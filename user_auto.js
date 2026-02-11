@@ -485,6 +485,8 @@ const aSession = {
             allArrivedTime: null    // Timestamp when all specialists arrived on adventure
         },
         steps: [],
+        invited: false,
+        player_invite: [],
         getGenerals: function (current) {
             const step = aSession.adventure.steps[current ? aSession.adventure.index : 0];
             if (!current && step.name !== 'InHomeLoadGenerals') return [];
@@ -532,6 +534,23 @@ const aSession = {
                 if (lost <= 0) return;
                 result.army[unit] = lost;
                 result.total += lost;
+            });
+            return result;
+        },
+        getStepIndex: function (stepName) {
+            var result = 0;
+            $.each(aSession.adventure.steps, function (index, step) {
+                if (step.name === stepName)
+                    result = index;
+                    return
+            });
+            return result;
+        },
+        hasStep: function (stepName) {
+            var result = false;
+            $.each(aSession.adventure.steps, function (index, step) {
+                if (step.name === stepName)
+                    result = true;
             });
             return result;
         },
@@ -943,6 +962,12 @@ const aQueue = {
         },
         finishAdventureQuests: function () {
             try {
+
+                if (!aAdventure.info.isOnAdventure()) {
+                    aDebug.log('adventure', 'finishAdventureQuests: Not on adventure island');
+                    return;
+                }
+
                 aDebug.log('adventure', 'finishAdventureQuests: Checking for finished quests');
                 var finishedQuests = game.quests.GetQuestPool().GetQuest_vector().toArray().filter(function (e) { return e && e.isFinished(); });
                 aDebug.log('adventure', 'finishAdventureQuests: Found', finishedQuests.length, 'finished quests');
@@ -970,6 +995,23 @@ const aQueue = {
                 });
             } catch (er) { }
         },
+        finishAdventureInvited: function () {
+            try {
+                aDebug.log('adventure', 'finishAdventureInvited: ');
+
+                if (!aAdventure.info.isOnAdventure()) {
+                    aDebug.log('adventure', 'finishAdventureInvited: Not on adventure island');
+                    return;
+                }
+
+                AdventureManager.removeAdventure(aAdventure.info.getActiveAdvetureID());
+                aSession.isOn.Adventure = false;
+                aSession.adventure.action = "FinishAdventure";
+                aSession.adventure.lastTime = new Date().getTime();
+                game.gi.visitZone(game.gi.mCurrentPlayer.GetHomeZoneId());
+                aUI.playSound('QuestComplete');
+            } catch (er) { }
+        },
         loadGeneralUnits: function (args) {
             aDebug.log('adventure', 'loadGeneralUnits: Loading units for general');
             aDebug.log('adventure', 'loadGeneralUnits: Message:', args.message);
@@ -991,6 +1033,20 @@ const aQueue = {
                     args.total
                 ),
                 'Adventure');
+        },
+        sendGeneralsHome: function (args) {
+            var homeID = game.gi.mCurrentPlayer.GetHomeZoneId()
+
+            aDebug.log('adventure', 'sendGeneralsHome: Sending general', args.id, '(', args.num, '/', args.total, ') home', homeID);
+            armyServices.specialist.sendToZone(
+                armyGetSpecialistFromID(args.id),
+                homeID
+            );
+            aUI.updateStatus(
+                'Sending generals home ({0}/{1})'.format(
+                    args.num,
+                    args.total
+                ));
         },
         travelToZone: function (destination) {
             const to = {
@@ -1549,7 +1605,6 @@ const aUtils = {
                 return true;
             } catch (e) {
                 console.error('Path validation error: ' + e);
-                console.error('Path validation error: ' + e);
                 return false;
             }
         },
@@ -1707,7 +1762,8 @@ const aUtils = {
                         var nextStep = aSession.adventure.steps[nextStepIndex];
 
                         // If next step is not WaitForDeparture, inject it
-                        if (!nextStep || nextStep.name !== 'WaitForDeparture') {
+
+                        if (!aSession.adventure.hasStep('WaitForDeparture')) {
                             aDebug.log('adventure', 'zoneRefreshed: Auto-injecting WaitForDeparture step at index', nextStepIndex);
                             aSession.adventure.steps.splice(nextStepIndex, 0, {
                                 name: 'WaitForDeparture',
@@ -2151,7 +2207,7 @@ const aUI = {
                 template.label || loca.GetText('ADN', template.name),
                 amount
             );
-            return { label: label, enabled: (amount || aAdventure.info.getActiveAdvetureID(template.name)) ? true : false, name: name, onSelect: aUI.menu.startAutoAdventure };
+            return { label: label, enabled: (amount || aAdventure.info.getActiveAdvetureID(template.name) || template.invited) ? true : false, name: name, onSelect: aUI.menu.startAutoAdventure };
         },
         featureLabel: function (feature) {
             const name = feature.replace(/_/g, "");
@@ -2176,8 +2232,14 @@ const aUI = {
                     aUtils.file.Read(aUtils.file.getPath(0, event.target.name));
 
                 const AdventureActive = aAdventure.info.getActiveAdvetureID(adventure.name) ? 1 : 0;
-                const mapCount = aBuffs.getBuffAmount(['Adventure', adventure.name]) + AdventureActive;
-                if (mapCount < 1)
+                if (adventure.invited) {
+                    aDebug.log('adventure', 'startAutoAdventure', 'invited mode set mapCount to 99');
+                    const mapCount = 99
+                } else {
+                    const mapCount = aBuffs.getBuffAmount(['Adventure', adventure.name]) + AdventureActive;
+                }
+
+                if (!adventure.invited && mapCount < 1)
                     return aUI.Alert("You don't have any adventure maps for this adventure!", "ERROR");
 
                 var repeat = confirm("Repeat the adventure as many as you have? x{0}".format(mapCount));
@@ -2192,6 +2254,7 @@ const aUI = {
                 aSession.adventure.id = event.target.name;
                 aUI.Alert(loca.GetText('ADN', adventure.name) + " is selected", adventure.name);
                 aSession.isOn.Adventure = true;
+                aSession.adventure.paused = false;
                 aUI.modals.adventure.AM_LoadInfo();
                 aUI.menu.SelectedAdventure = event.target.name;
                 aUI.menu.init();
@@ -2914,6 +2977,22 @@ const aUI = {
                             ])
                         );
                         break;
+                    case 'InvitePlayerToAdventure':
+                        $.each(step.invite_player, function (index, player) {
+                            selectedStep.append(
+                                aUtils.create.Row([
+                                    [2, 'Invite Player:'],
+                                    [7, aUtils.create.Span("selectedStep_InvitePlayer"+index, player)],
+                                    [2, aUtils.create.Button("", "Change").click(function () {
+                                        var playerName = prompt("Player name to invite")
+                                        if (!playerName) return;
+                                        step.invite_player[index] = playerName;
+                                        $("#selectedStep_InvitePlayer"+index).text(step.invite_player[index])
+                                    })]
+                                ])
+                            );
+                        });
+                        break;
                     case 'ProduceItem':
                     case 'ApplyBuff':
                         const item = aAdventure.data.getItems($("#aTemplate_AdventureSelect").val())[step.data];
@@ -2986,9 +3065,53 @@ const aUI = {
                         ]);
                         aUI.modals.adventure.TM_UpdateTemplateAttacks(step.data);
                         break;
+                    case 'SendHome':
+                        selectedStep.append([
+                            aUtils.create.Row([[12, 'This is a saved version of the data (Update if needed)']]),
+                            aUtils.create.Row([
+                                [3, "Template file: "],
+                                [7, aUtils.create.Span('selectedStep_TemplateFile', step.file)],
+                                [2, aUtils.create.Button("", "Update").click(function () {
+                                    const data = aUtils.file.Read(step.file);
+                                    aUI.modals.adventure.TM_UpdateStepStatus(data, data ? "Updated" : "Failed");
+                                    if (!data) return;
+                                    step.data = data;
+                                    aUI.modals.adventure.TM_UpdateTemplateAttacks(data);
+                                })]
+                            ]),
+                            $('<br>'),
+                            createTableRow([
+                                [5, "General"],
+                                [4, "Army"],
+                                [1, "Move"],
+                                [1, "Attack"],
+                                [1, "Delay"]
+                            ], true),
+                            aUtils.create.Span('selectedStep_TemplateAttacks').addClass('small')
+                        ]);
+                        aUI.modals.adventure.TM_UpdateTemplateAttacks(step.data);
+                        break;
+                    case 'UnloadGenerals':
+                        selectedStep.append([
+                            aUtils.create.Row([
+                                [11, "Skip for moving generals"],
+                                [1, createSwitch('skip_moving_generals', step.skipMovingGeneral || false)],
+                            ]),
+                        ]);
+                        break;
+                    case 'Pause':
+                        selectedStep.append([
+                            aUtils.create.Row([
+                                [11, "Play a sound when pausing!"],
+                                [1, createSwitch('play_sound', step.playSound || false)],
+                            ]),
+                        ]);
+                        break;
                 }
                 $("#skip_production").change(function () { step.skip = $(this).is(":checked"); });
                 $("#kill_all_enemies").change(function () { step.killAll = $(this).is(":checked"); });
+                $("#play_sound").change(function () { step.playSound = $(this).is(":checked"); });
+                $("#skip_moving_generals").change(function () { step.skipMovingGeneral = $(this).is(":checked"); });
             },
             TM_SaveTemplate: function () {
                 const LHTemp = aWindow.withsBody('#LHTemp').text();
@@ -3000,8 +3123,10 @@ const aUI = {
                         { name: 'InHomeLoadGenerals', file: LHTemp, data: aUtils.file.Read(LHTemp) },
                         { name: 'StartAdventure' },
                         { name: 'SendGeneralsToAdventure' }
-                    ].concat(aWindow.steps)
+                    ].concat(aWindow.steps),
+                    invited: $('#LHAdventureInvited').is(":checked")
                 }
+                aDebug.log('adventure', 'TM_SaveTemplate', template);
                 template.steps.push({ name: 'LoadGeneralsToEnd' });
                 template.hash = hash(JSON.stringify(template));
                 var id = aWindow.adventureIndex ?
@@ -3014,8 +3139,11 @@ const aUI = {
                     aSettings.defaults.Adventures.templates.push({
                         label: prompt("Custom adventure name"),
                         name: template.name,
-                        id: id
+                        id: id,
+                        invited: template.invited
                     });
+                } else {
+                    aSettings.defaults.Adventures.templates[aWindow.adventureIndex].invited = template.invited
                 }
                 aSettings.save(true);
                 if (!aWindow.adventureIndex)
@@ -3038,7 +3166,7 @@ const aUI = {
                 var adventureSelect = function () {
                     const select = aUtils.create.Select('aTemplate_AdventureSelect');
                     $.each(aAdventure.data.getAdventures(), function (category, adventures) {
-                        if (['Scenario', 'Coop'].indexOf(category) !== -1) return;
+                        if (['Scenario'].indexOf(category) !== -1) return;
                         var optGroup = $('<optgroup>', { label: category });
                         $.each(adventures, function (i, adv) {
                             const disabled = aAdventure.data.getAdventureType(adv) === "Venture" && !aAdventure.data.getItems(adv) ? true : false;
@@ -3061,6 +3189,7 @@ const aUI = {
                                 [7, aUtils.create.Span('LHTemp')],
                                 [2, aUtils.create.Button("LHTempSelect", "Select")]
                             ]),
+                            aUtils.create.Row([[3, 'Invited'], [2, createSwitch('LHAdventureInvited', false)]]),
                         ])
                     ]], 'main'),
                     $('<br>'),
@@ -3125,7 +3254,11 @@ const aUI = {
                             $('<li>').html($('<a>', { 'href': '#', 'name': 'ReturnHome', 'class': 'venture_only' }).text("Return Home")),
                             $('<li>').html($('<a>', { 'href': '#', 'name': 'VisitAdventure' }).text("Load Adventure")),
                             $('<li>').html($('<a>', { 'href': '#', 'name': 'CollectPickups', 'class': 'venture_only' }).text("Collect Pickups")),
+                            $('<li>').html($('<a>', { 'href': '#', 'name': 'InvitePlayerToAdventure' }).text("Invite Player/s")),
                             $('<li>').html($('<a>', { 'href': '#', 'name': 'AdventureTemplate' }).text("Adventure Template/s")),
+                            $('<li>').html($('<a>', { 'href': '#', 'name': 'UnloadGenerals' }).text("Unload General/s")),
+                            $('<li>').html($('<a>', { 'href': '#', 'name': 'SendHome' }).text("Send General/s Home")),
+                            $('<li>').html($('<a>', { 'href': '#', 'name': 'Pause' }).text("Pause")),
                         ])
                     ])
                 )
@@ -3145,6 +3278,33 @@ const aUI = {
                             aUI.modals.adventure.TM_UpdateView();
                         };
                         root.addEventListener(window.runtime.flash.events.FileListEvent.SELECT_MULTIPLE, selectHandler);
+                    } else if (this.name === 'SendHome') {
+                        var txtFilter = new air.FileFilter("Template", "*.*");
+                        var root = new air.File();
+                        root.browseForOpenMultiple("Open", new window.runtime.Array(txtFilter));
+                        // Use self-removing handler to prevent memory leak
+                        var selectHandler = function (event) {
+                            root.removeEventListener(window.runtime.flash.events.FileListEvent.SELECT_MULTIPLE, selectHandler);
+                            event.files.forEach(function (file) {
+                                const data = aUtils.file.Read(file.nativePath);
+                                if (!data) return alert('Invalid file');
+                                aWindow.steps.push({ name: 'SendHome', file: file.nativePath, data: data });
+                            });
+                            aUI.modals.adventure.TM_UpdateView();
+                        };
+                        root.addEventListener(window.runtime.flash.events.FileListEvent.SELECT_MULTIPLE, selectHandler);
+                    } else if (this.name === 'InvitePlayerToAdventure') {
+                        var maxPlayer = aAdventure.data.getAdventureMaxPlayers($("#aTemplate_AdventureSelect").val())
+                        if (maxPlayer == 1) {
+                            return alert("This adventure have no room for more player!");
+                        }
+                        var invite_player = []
+                        for (var i = 1; i < maxPlayer; i++) {
+                            var playerName = prompt("Player name to invite")
+                            invite_player.push(playerName)
+                        }
+                        aWindow.steps.push({ name: 'InvitePlayerToAdventure', invite_player: invite_player });
+                        aUI.modals.adventure.TM_UpdateView();
                     } else {
                         const isNotVenture = aAdventure.data.getAdventureType($("#aTemplate_AdventureSelect").val()) !== "Venture";
                         if (this.name === 'CollectPickups' && isNotVenture)
@@ -3163,6 +3323,7 @@ const aUI = {
                     $('#aTemplate_AdventureSelect').val(content.name);
                     $("#adventureIcon").html(getImage(assets.GetBuffIcon($('#aTemplate_AdventureSelect').val()).bitmapData));
                     $('#aTemplate_AdventureSelect').prop('disabled', true);
+                    $("#LHAdventureInvited").prop( "checked", content.invited );
                     aUI.modals.adventure.TM_LoadHomeTemplate(content.steps[0].file);
                     aWindow.steps = content.steps.slice(3, -1);
                     aUI.modals.adventure.TM_UpdateView();
@@ -3266,7 +3427,7 @@ const aUI = {
                     $("#aAdventureAmount").html(buffAmount);
                     $("#aAdventureRepeats").html(aSession.adventure.repeatCount);
                     $("#aAdventureFile").html("Saved Locally!!");
-                    $("#aAdventureToggle").prop("disabled", buffAmount === 0);
+                    //$("#aAdventureToggle").prop("disabled", buffAmount === 0);
                     $('#aAdventureTotalGenerals').text(aSession.adventure.getGenerals().length);
                     $('#aAdventureTotalEnemies').text(aSession.adventure.getEnemies().all);
                     aUI.modals.adventure.AM_UpdateInfo();
@@ -3310,7 +3471,7 @@ const aUI = {
                         var details = "";
 
                         // For AdventureTemplate, show filename from step.file
-                        if (step.name === 'AdventureTemplate' && step.file) {
+                        if (['AdventureTemplate', 'SendHome'].indexOf(step.name) >= 0 && step.file) {
                             details = step.file.split('\\').pop().split('/').pop();
                         } else if (step.data) {
                             if (typeof step.data === 'object') {
@@ -6191,8 +6352,8 @@ const aAdventure = {
                     }
                 });
                 var message = null;
-                if (attackerState.busy.total) {
-                    aDebug.log('adventure', 'attemptMove: Waiting for', attackerState.busy.total, 'generals');
+                if (allState.busy.total) {
+                    aDebug.log('adventure', 'attemptMove: Waiting for', allState.busy.total, 'generals');
                     message = "Waiting for Generals ({0}/{1}){2}!!".format(
                         allState.total - allState.busy.total,
                         allState.total,
@@ -6221,7 +6382,7 @@ const aAdventure = {
                 aDebug.log('adventure', 'attemptLoad: Checking if any generals have units assigned');
                 var generalsWithUnits = aSpecialists.getSpecialists(SPECIALIST_TYPE.GENNERAL).filter(function(g) {
                     var army = g.GetArmy();
-                    var hasUnits = army && army.GetUnitsCount() > 0;
+                    var hasUnits = g.GetGarrisonGridIdx() > 0 && g.HasUnits() && !g.IsInUse() && !g.isTravellingAway();
                     if (hasUnits) {
                         var name = g.GetName ? g.GetName() : 'Unknown';
                         aDebug.log('adventure', 'attemptLoad: General', name, 'has', army.GetUnitsCount(), 'units');
@@ -6234,7 +6395,7 @@ const aAdventure = {
                 if (generalsWithUnits.length > 0) {
                     aDebug.log('adventure', 'attemptLoad: Unloading all generals before loading new wave');
                     shortcutsFreeAllUnits();
-                    return aAdventure.auto.result("Unloading units from all generals", false, 1);
+                   return aAdventure.auto.result("Unloading units from all generals", false, 1);
                 }
 
                 aDebug.log('adventure', 'attemptLoad: All generals are empty, proceeding to load');
@@ -6328,14 +6489,31 @@ const aAdventure = {
                 var id = 0;
                 adventure = adventure || aSession.adventure.name;
                 AdventureManager.getAdventures().forEach(function (adv) {
-                    if (adv.adventureName === adventure && AdventureManager.isMyAdventure(adv)) {
-                        id = adv.zoneID;
+                    if (aSession.adventure.invited) {
+                        if (adv.adventureName === adventure && !AdventureManager.isMyAdventure(adv)) {
+                            id = adv.zoneID;
+                        }
+                    } else {
+                        if (adv.adventureName === adventure && AdventureManager.isMyAdventure(adv)) {
+                            id = adv.zoneID;
+                        }
                     }
                 });
                 return id;
             } catch (er) { return 0; }
         },
-
+        getHostedAdventure: function (adventure) {
+            try {
+                var result = null;
+                adventure = adventure || aSession.adventure.name;
+                AdventureManager.getAdventures().forEach(function (adv) {
+                    if (adv.adventureName === adventure && AdventureManager.isMyAdventure(adv)) {
+                        result = adv;
+                    }
+                });
+                return result;
+            } catch (er) { return 0; }
+        },
         /**
          * Checks if any generals in the list are currently busy
          * @param {Array|Object} generals - List of general IDs or general data object
@@ -6637,6 +6815,9 @@ const aAdventure = {
         getAdventureType: function (name) {
             return game.def('AdventureSystem::cAdventureDefinition').FindAdventureDefinition(name).GetType_string();
         },
+        getAdventureMaxPlayers: function (name) {
+            return game.def('AdventureSystem::cAdventureDefinition').FindAdventureDefinition(name).mMaxPlayers;
+        },
         getItems: function (adventure) {
             const name = adventure || aSession.adventure.name;
             return game.auto.resources.AdventureItems[name.replace('BuffAdventures_', '')];
@@ -6681,6 +6862,7 @@ const aAdventure = {
                 aDebug.log('adventure', 'assignAllUnitsToFinish: Found', generals.length, 'generals');
 
                 generals.forEach(function (general) {
+
                     var generalName = general.GetName ? general.GetName() : 'Unknown';
                     var generalArmy = general.GetArmy();
                     var hasEliteUnits = generalArmy.HasEliteUnits();
@@ -6688,6 +6870,11 @@ const aAdventure = {
 
                     aDebug.log('adventure', 'assignAllUnitsToFinish: Processing general:', generalName,
                         ', hasElite:', hasEliteUnits, ', capacity:', remainingCapacity);
+
+                    if (general.GetGeneralState() != 0) {
+                        aDebug.log('adventure', 'assignAllUnitsToFinish: Skipping general', generalName, '- not idle');
+                        return;
+                    }
 
                     if (remainingCapacity === 0) {
                         aDebug.log('adventure', 'assignAllUnitsToFinish: Skipping general', generalName, '- no capacity');
@@ -6974,6 +7161,22 @@ const aAdventure = {
             $.each(lostArmy.army, function (unitName, unitsNeeded) {
                 aQueue.addToWaiting('startProduction', [unitName, unitsNeeded, false]);
             });
+        },
+        invitePlayer: function (name) {
+            var adventureID = aAdventure.info.getActiveAdvetureID();
+            if (adventureID) {
+                globalFlash.gui.mFriendsList.GetFilteredFriends(name, true).forEach(function(item){
+                    aDebug.log('adventure', 'invitePlayer', item);
+                    var dIntegerVO = swmmo.getDefinitionByName("Communication.VO.dIntegerVO");
+                    var vo = new dIntegerVO();
+                    vo.value = item.id
+
+                    game.gi.mClientMessages.SendMessagetoServer(92, adventureID, vo);
+
+                });
+            } else {
+                aDebug.log('adventure', 'action - invitePlayer invalid adventureID', adventureID);
+            }
         }
     },
 
@@ -6997,14 +7200,19 @@ const aAdventure = {
                 aUI.Alert('Auto Adventure Completed!', 'ARMY');
                 aUI.modals.adventure.AM_LoadInfo();
             } else if (aSession.adventure.index < aSession.adventure.steps.length) {
-                if (aAdventure.info.isOnAdventure() && aAdventure.info.getFinishedQuests(true))
-                    aQueue.add("finishAdventureQuests");
                 var result = aAdventure.auto.execStep.current();
                 if (result) {
                     if (result.next) { aSession.adventure.nextStep(); }
                     if (result.message) { aQueue.add('status', [result.message, 'Adventure']); }
                     if (result.interval) { aQueue.interval = result.interval; }
                     aSettings.save();
+                }
+            } else if (aSession.adventure.index = aSession.adventure.steps.length) {
+                if (aAdventure.info.isOnAdventure() && aAdventure.info.getFinishedQuests(true)) {
+                    if (!aSession.adventure.invited)
+                        aQueue.add("finishAdventureQuests");
+                    else                
+                        aQueue.add("finishAdventureInvited");
                 }
             } else {
                 aAdventure.army.updateArmy();
@@ -7071,10 +7279,21 @@ const aAdventure = {
                         return aAdventure.auto.result('"{0}" is active'.format(loca.GetText('ADN', aSession.adventure.name)), true, 3);
                     } else if (aSession.adventure.action.indexOf('WaitingAdventure') === 0) {
                         var num = parseInt(aSession.adventure.action.split('_')[1]);
-                        var nextAction = num > 2 ? '' : 'WaitingAdventure_' + (num + 1);
-                        aDebug.log('adventure', 'StartAdventure: Wait state - attempt', num, ', next:', nextAction);
-                        aSession.adventure.action = nextAction;
-                        return aAdventure.auto.result('Waiting for "{0}" to start'.format(loca.GetText('ADN', aSession.adventure.name)));
+                        if (aSession.adventure.invited) {
+                            var nextAction = aSession.adventure.action;
+                            aDebug.log('adventure', 'StartAdventure: Wait for invite , next:', nextAction);
+                            aSession.adventure.action = nextAction;
+                            return aAdventure.auto.result('Waiting for invite to "{0}" '.format(loca.GetText('ADN', aSession.adventure.name)));
+                        } else {
+                            var nextAction = num > 2 ? '' : 'WaitingAdventure_' + (num + 1);
+                            aDebug.log('adventure', 'StartAdventure: Wait state - attempt', num, ', next:', nextAction);
+                            aSession.adventure.action = nextAction;
+                            return aAdventure.auto.result('Waiting for "{0}" to start'.format(loca.GetText('ADN', aSession.adventure.name)));
+                        }
+                    } else if (aSession.adventure.invited) {
+                        aDebug.log('adventure', 'StartAdventure: Waiting for adventure invite');
+                        aSession.adventure.action = 'WaitingAdventure_1';
+                        return aAdventure.auto.result();
                     } else {
                         var hasMap = aBuffs.getBuffAmount(['Adventure', aSession.adventure.name]);
                         aDebug.log('adventure', 'StartAdventure: Adventure map check - has map:', hasMap);
@@ -7113,7 +7332,15 @@ const aAdventure = {
                         return aAdventure.auto.result("All Units are loaded!!", true, 2);
                     }
 
+                    if (!aSession.adventure.action) {
+                        aSession.adventure.action = "load";
+                        aDebug.log('adventure', 'InHomeLoadGenerals: Unloading all generals before loading');
+                        shortcutsFreeAllUnits();
+                        return aAdventure.auto.result("Unloading units from all generals", false, 1);
+                    }
+
                     aDebug.log('adventure', 'InHomeLoadGenerals: Attempting to load units');
+                    aSession.adventure.action = '';
                     return aAdventure.battle.attemptLoad(state, false);
                 } catch (er) { console.error(er) }
             },
@@ -7180,6 +7407,9 @@ const aAdventure = {
                         aDebug.log('adventure', 'UseSpeedBuff: Specialists still busy, waiting for them to reach star');
                         return aAdventure.auto.result("Waiting for troops at star before applying speed buff", false, 2);
                     }
+
+                    aDebug.log('adventure', 'UseSpeedBuff: Resync with server');
+                    menuZoneRefreshHandler()
 
                     const speedBuff = aSession.adventure.currentStep().data || aSettings.defaults.Adventures.speedBuff;
                     aDebug.log('adventure', 'UseSpeedBuff: Target buff:', speedBuff);
@@ -7266,8 +7496,10 @@ const aAdventure = {
 
                     aDebug.log('adventure', 'UnloadGenerals: Found', allSpecialists.length, 'total,', arrivedSpecialists.length, 'arrived,', travelingSpecialists.length, 'traveling');
 
+                    const step = aSession.adventure.currentStep();
+
                     // Wait for expected generals to arrive AND be idle (not traveling)
-                    if (expectedGenerals.length > 0) {
+                    if (expectedGenerals.length > 0 && !step.skipMovingGeneral) {
                         // Still waiting for some to appear on the zone
                         if (allSpecialists.length < expectedGenerals.length) {
                             aSession.adventure.unloadGenerals.allArrivedTime = null;
@@ -7289,22 +7521,24 @@ const aAdventure = {
                         return aAdventure.auto.result("No specialists found", true);
                     }
 
-                    // All expected specialists have arrived - track the arrival time
-                    if (!aSession.adventure.unloadGenerals.allArrivedTime) {
-                        aSession.adventure.unloadGenerals.allArrivedTime = Date.now();
-                        aDebug.log('adventure', 'UnloadGenerals: All specialists arrived, starting settle timer');
-                    }
+                    if (!step.skipMovingGeneral) {
+                        // All expected specialists have arrived - track the arrival time
+                        if (!aSession.adventure.unloadGenerals.allArrivedTime) {
+                            aSession.adventure.unloadGenerals.allArrivedTime = Date.now();
+                            aDebug.log('adventure', 'UnloadGenerals: All specialists arrived, starting settle timer');
+                        }
 
-                    // Calculate elapsed time since all arrived
-                    var elapsedSeconds = Math.floor((Date.now() - aSession.adventure.unloadGenerals.allArrivedTime) / 1000);
-                    var remainingSettle = UNLOAD_GENERALS_SETTLE_SECONDS - elapsedSeconds;
+                        // Calculate elapsed time since all arrived
+                        var elapsedSeconds = Math.floor((Date.now() - aSession.adventure.unloadGenerals.allArrivedTime) / 1000);
+                        var remainingSettle = UNLOAD_GENERALS_SETTLE_SECONDS - elapsedSeconds;
 
-                    aDebug.log('adventure', 'UnloadGenerals: Settle time - elapsed:', elapsedSeconds, 's, remaining:', Math.max(0, remainingSettle), 's');
+                        aDebug.log('adventure', 'UnloadGenerals: Settle time - elapsed:', elapsedSeconds, 's, remaining:', Math.max(0, remainingSettle), 's');
 
-                    // Wait for settle time before unloading
-                    if (remainingSettle > 0) {
-                        aDebug.log('adventure', 'UnloadGenerals: Waiting for settle time');
-                        return aAdventure.auto.result("Waiting for specialists to settle ({0}s)".format(remainingSettle), false, 2);
+                        // Wait for settle time before unloading
+                        if (remainingSettle > 0) {
+                            aDebug.log('adventure', 'UnloadGenerals: Waiting for settle time');
+                            return aAdventure.auto.result("Waiting for specialists to settle ({0}s)".format(remainingSettle), false, 2);
+                        }
                     }
 
                     // Unload all troops from all generals
@@ -7321,6 +7555,96 @@ const aAdventure = {
                     if (er.stack) aDebug.error('adventure', 'UnloadGenerals: Stack:', er.stack);
                     return aAdventure.auto.result("Error in UnloadGenerals, skipping", true);
                 }
+            },
+            RetranchAllGenerals: function () {
+                try {
+                    aDebug.log('adventure', 'RetranchAllGenerals: Starting step');
+
+                    if (!aAdventure.info.isOnAdventure()) {
+                        aDebug.log('adventure', 'RetranchAllGenerals: Not on adventure island');
+                        return aAdventure.auto.result("You must be on adventure island!");
+                    }
+
+                    // Get ALL specialists currently on adventure
+                    var allSpecialists = [];
+                    var arrivedSpecialists = [];
+                    var travelingSpecialists = [];
+
+                    try {
+                        game.getSpecialists().forEach(function (spec) {
+                            try {
+                                if (spec && spec.getPlayerID() === game.player.GetPlayerId()) {
+                                    var id = spec.GetUniqueID().toKeyString();
+                                    allSpecialists.push(id);
+
+                                    // Check if this specialist is still traveling
+                                    var isTraveling = spec.GetTask() !== null;
+
+                                    if (isTraveling) {
+                                        travelingSpecialists.push(id);
+                                    } else {
+                                        arrivedSpecialists.push(id);
+                                    }
+
+                                    try {
+                                        var specName = spec.getName ? spec.getName(false) : 'ID:' + spec.GetType();
+                                        var status = isTraveling ? 'traveling' : 'arrived';
+                                        aDebug.log('adventure', 'RetranchAllGenerals: Found specialist:', specName, '-', status);
+                                    } catch (nameError) {
+                                        aDebug.log('adventure', 'RetranchAllGenerals: Found specialist ID:', id);
+                                    }
+                                }
+                            } catch (specError) {
+                                aDebug.error('adventure', 'RetranchAllGenerals: Error checking specialist:', specError.message || specError.toString());
+                            }
+                        });
+                    } catch (e) {
+                        aDebug.error('adventure', 'RetranchAllGenerals: Error collecting specialists:', e.message || e.toString());
+                        if (e.stack) aDebug.error('adventure', 'RetranchAllGenerals: Stack:', e.stack);
+                    }
+
+                    if (!aSession.adventure.action) {
+                        aSession.adventure.action = "retranch";
+                        aDebug.log('adventure', 'RetranchAllGenerals: Initializing action state to RETRANCH');
+                    }
+
+                    if (aSession.adventure.action === "retranch") {
+
+                        // All are on zone, but some still traveling
+                        if (travelingSpecialists.length > 0) {
+                            aSession.adventure.unloadGenerals.allArrivedTime = null;
+                            aDebug.log('adventure', 'RetranchAllGenerals: Waiting for specialists to finish traveling');
+                            return aAdventure.auto.result("Waiting for specialists to arrive ({0}/{1})".format(arrivedSpecialists.length, allSpecialists.length), false, 2);
+                        }
+
+                        $.each(allSpecialists, function (index, id) {
+                            // var garrisonIdx = general.spec.GetGarrisonGridIdx();
+                            // aDebug.log('adventure', 'retranch: Checking general for retrench - garrisonIdx:', garrisonIdx);
+                            // if (!garrisonIdx) {
+                             // aDebug.log('adventure', 'retranch: Skipping general - no garrisonIdx');
+                               // return;
+                            //}
+                            //aDebug.log('adventure', 'retranch: Retrenching general with garrisonIdx:', garrisonIdx);
+                            aQueue.add('retranchGeneral', { id: id, order: "({0}/{1})".format(index + 1, allSpecialists.length) });
+                        });
+                        aDebug.log('adventure', 'AdventureTemplate: MOVE complete, transitioning to LOAD');
+                        aSession.adventure.action = 'wait';
+                        return aAdventure.auto.result("Waiting for specialists retranch", false, 2);
+                    }
+
+                    if (aSession.adventure.action === "wait") {
+                        if (travelingSpecialists.length > 0) {
+                            return aAdventure.auto.result("Waiting for specialists to arrive ({0}/{1})".format(travelingSpecialists.length, allSpecialists.length), false, 2);
+                        }                        
+                    }
+                    aSession.adventure.action = '';
+                    return aAdventure.auto.result("All generals retranched", true, 2);
+
+                } catch (er) {
+                    aDebug.error('adventure', 'RetranchAllGenerals: Fatal error:', er);
+                    if (er.stack) aDebug.error('adventure', 'RetranchAllGenerals: Stack:', er.stack);
+                    return aAdventure.auto.result("Error in RetranchAllGenerals, skipping", true);
+                } 
             },
             WaitForDeparture: function () {
                 try {
@@ -7356,12 +7680,23 @@ const aAdventure = {
                     aSession.adventure.departureWaitStartTime = null;
                     aDebug.log('adventure', 'WaitForDeparture: Wait complete, injecting UnloadGenerals step');
 
-                    // Inject UnloadGenerals step after this one
-                    var nextStepIndex = aSession.adventure.index + 1;
-                    var nextStep = aSession.adventure.steps[nextStepIndex];
 
-                    if (!nextStep || nextStep.name !== 'UnloadGenerals') {
-                        aSession.adventure.steps.splice(nextStepIndex, 0, {
+                    const index = aSession.adventure.getStepIndex('UseSpeedBuff')
+                    // Inject RetranchAllGenerals step after this one
+                    //var nextStepIndex = aSession.adventure.index + 1;
+
+                    if (!aSession.adventure.hasStep('RetranchAllGenerals')) {
+                        aSession.adventure.steps.splice(index, 0, {
+                            name: 'RetranchAllGenerals',
+                            data: null
+                        });
+                        console.info('WaitForDeparture: Injected RetranchAllGenerals step');
+                    }
+
+                    // Inject UnloadGenerals step after this one
+
+                    if (!aSession.adventure.hasStep('UnloadGenerals')) {
+                        aSession.adventure.steps.splice(index, 0, {
                             name: 'UnloadGenerals',
                             data: null
                         });
@@ -7373,6 +7708,76 @@ const aAdventure = {
                     aDebug.error('adventure', 'WaitForDeparture: Fatal error:', er);
                     if (er.stack) aDebug.error('adventure', 'WaitForDeparture: Stack:', er.stack);
                     return aAdventure.auto.result("Error in WaitForDeparture, skipping", true);
+                }
+            },
+            InvitePlayerToAdventure: function () {
+                try {
+                    aDebug.log('adventure', 'InvitePlayerToAdventure: Starting step current action', aSession.adventure.action);
+
+                    var adventureID = aAdventure.info.getActiveAdvetureID();
+                    if (!adventureID) {
+                        aDebug.log('adventure', 'InvitePlayerToAdventure: No active adventure found');
+                        return aAdventure.auto.result("Can't find ({0}) in active adventures".format(loca.GetText('ADN', this.data.name)), false, 10);
+                    }
+
+                    const step = aSession.adventure.currentStep();
+
+                    if (!aSession.adventure.action) {
+                        aSession.adventure.action = "Invite";
+                        //menuZoneRefreshHandler()
+                        aDebug.log('adventure', 'InvitePlayerToAdventure: Initializing action state to Invite');
+                    }
+
+                    if (aSession.adventure.action === 'Invite') {
+                        aDebug.log('adventure', 'InvitePlayerToAdventure: Starting Invite action');
+                        adv = aAdventure.info.getHostedAdventure();
+                        advPlayers = [];
+
+                        $.each(adv.players, function (index, player) {
+                            advPlayers.push(player.username)
+                        });
+
+                        step.invite_player.forEach(function (player) {
+                            if (advPlayers.indexOf(player) === -1) {
+                                aDebug.log('adventure', 'InvitePlayerToAdventure: Inviting player ', player);
+                                aAdventure.action.invitePlayer(player);
+                            }
+                        });
+                        aSession.adventure.action = "Check";
+                        return aAdventure.auto.result("Invite done next step Check", false, 2);
+                    }
+
+                    if (aSession.adventure.action === 'Check') {
+                        aDebug.log('adventure', 'InvitePlayerToAdventure: Starting Check action');
+
+                        adv = aAdventure.info.getHostedAdventure();
+                        advPlayers = [];
+
+                        $.each(adv.players, function (index, player) {
+                            advPlayers.push(player.username);
+                        });
+
+                        missing = false
+
+                        step.invite_player.forEach(function (player) {
+                            if (advPlayers.indexOf(player) === -1) {
+                                aDebug.log('adventure', 'InvitePlayerToAdventure: Missing invited player ', player, ' retrying invite');
+                                missing = true
+                            }
+                        });
+                        if (missing) {
+                            aSession.adventure.action = "Invite";
+                            return aAdventure.auto.result("Missing player retrying", false, 2);
+                        }
+
+                        aSession.adventure.action = "";
+                    }
+
+                    return aAdventure.auto.result("Inviting Player complete", true, 2);
+
+                } catch (er) {
+                    aDebug.error('adventure', 'InvitePlayerToAdventure: Error:', er);
+                    console.error(er);
                 }
             },
             VisitAdventure: function () {
@@ -7692,14 +8097,6 @@ const aAdventure = {
                         return aAdventure.auto.result("You must be on adventure island to load all units");
                     }
 
-                    var enemies = aSession.adventure.getEnemies();
-                    aDebug.log('adventure', 'LoadGeneralsToEnd: Remaining enemies:', enemies.remaining);
-
-                    if (enemies.remaining > 0) {
-                        aDebug.log('adventure', 'LoadGeneralsToEnd: Still fighting, waiting for enemies to be killed');
-                        return aAdventure.auto.result("Waiting to kill enemies!!");
-                    }
-
                     aDebug.log('adventure', 'LoadGeneralsToEnd: Updating army info');
                     aAdventure.army.updateArmy();
 
@@ -7707,7 +8104,17 @@ const aAdventure = {
                     aDebug.log('adventure', 'LoadGeneralsToEnd: Free units count:', freeUnits.length);
 
                     if (!freeUnits.length) {
+                        menuZoneRefreshHandler()
                         aDebug.log('adventure', 'LoadGeneralsToEnd: No free units, ready to finish adventure');
+
+                        var enemies = aSession.adventure.getEnemies();
+                        aDebug.log('adventure', 'LoadGeneralsToEnd: Remaining enemies:', enemies.remaining);
+
+                        if (enemies.remaining > 0) {
+                            aDebug.log('adventure', 'LoadGeneralsToEnd: Still fighting, waiting for enemies to be killed');
+                            return aAdventure.auto.result("Waiting to kill enemies!!");
+                        }
+
                         return aAdventure.auto.result("No unassigned units, ready to finish", true);
                     }
 
@@ -7717,6 +8124,94 @@ const aAdventure = {
                     return aAdventure.auto.result();
                 } catch (err) {
                     aDebug.error('adventure', 'LoadGeneralsToEnd: Error:', err);
+                    console.error(err);
+                }
+            },
+            Pause: function () {
+                try {
+                    const step = aSession.adventure.currentStep();
+                    if (aSession.adventure.paused) {
+                        if (aSession.isOn.Adventure) {
+                            aSession.adventure.paused = false
+                            aDebug.log('adventure', 'Pause: Resuming');
+                            return aAdventure.auto.result("Resuming from pause", true, 3);
+                        }
+                    } else {
+                        aDebug.log('adventure', 'Pause: pausing step execution. Click start to resume');
+                        aSession.adventure.paused = true;
+                        aSession.isOn.Adventure = false;
+                        $("#aAdventureToggle").data("cmd", aSession.isOn.Adventure ? 'stop' : 'start').text(aSession.isOn.Adventure ? 'Stop' : 'Start');
+
+                        if (step.playSound) {
+                            aUI.playSound('QuestComplete');
+                        }
+                    }
+                } catch (err) {
+                    aDebug.error('adventure', 'Pause: Error:', err);
+                    console.error(err);
+                }
+            },
+            SendHome: function() {
+                try {
+                    if (!aAdventure.info.isOnAdventure()) {
+                        aDebug.log('adventure', 'SendHome: NOT on adventure island');
+                        return aAdventure.auto.result("You must be on adventure island!");
+                    }
+
+                    aAdventure.army.updateArmy();
+                    const step = aSession.adventure.currentStep();
+                    battlePacket = battleLoadDataCheck(step.data);
+                    const allState = aAdventure.battle.getState();
+
+                    var fileName = step.file ? step.file.split('\\').pop().split('/').pop() : 'Template';
+                    aDebug.log('adventure', 'SendHome: Processing', fileName);
+
+                    const generals = aSession.adventure.getGenerals(aSession.adventure.index);
+                    aDebug.log('adventure', 'SendHome: Found', generals.length, 'generals to send');
+
+                    if (!generals.length) {
+                        aDebug.log('adventure', 'SendHome: No generals to send');
+                        return aAdventure.auto.result("Can't send generals");
+                    }
+
+                    if (aAdventure.info.areGeneralsBusy(generals)) {
+                        aDebug.log('adventure', 'SendHome: Generals are busy, waiting');
+                        return aAdventure.auto.result(null);
+                    }
+
+                    if (!aSession.adventure.action) {
+                        aSession.adventure.action = "load";
+                        aDebug.log('adventure', 'SendHome: Initializing action state to MOVE');
+                    }
+
+                    if (aSession.adventure.action === "load") {
+                        aDebug.log('adventure', 'SendHome: LOAD phase - army matched:', allState.army.matched);
+                        if (!allState.army.matched) {
+                            aDebug.log('adventure', 'SendHome: Attempting load operations');
+                            return aAdventure.battle.attemptLoad(allState, false);
+                        }
+                        aDebug.log('adventure', 'SendHome: LOAD complete, transitioning to TRAVEL');
+                        aSession.adventure.action = "travel";
+                    }
+
+                    if (aSession.adventure.action === "travel") {
+                        aDebug.log('adventure', 'SendHome: Queuing', generals.length, 'generals for travel');
+
+                        generals.forEach(function (id, index) {
+                            try {
+                                var gen = armyGetSpecialistFromID(id);
+                                var genName = gen && gen.getName ? gen.getName(false) : id;
+                                aDebug.log('adventure', 'SendHome: Queuing general', index + 1, '/', generals.length, '-', genName);
+                            } catch (e) {
+                                aDebug.log('adventure', 'SendHome: Queuing general', index + 1, '/', generals.length, '-', id);
+                            }
+                            aQueue.add('sendGeneralsHome', { id: id, num: index + 1, total: generals.length });
+                        });
+                        aSession.adventure.action = "";
+                        return aAdventure.auto.result('All general sent', true, 3);
+                    }
+                } catch (err) {
+                    aDebug.error('adventure', 'SendHome: Error:', err);
                     console.error(err);
                 }
             }
